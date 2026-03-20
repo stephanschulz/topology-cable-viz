@@ -36,7 +36,7 @@ If `visualize_points.json` is missing, the app displays an error and suggests ge
 
 ## Run Locally
 
-Serve the folder with any static server, then open `visualize.html`.
+Serve the folder with any static server, then open `index.html` (repo root is also the [GitHub Pages](https://stephanschulz.ca/topology-cable-viz/) entry).
 
 Examples:
 

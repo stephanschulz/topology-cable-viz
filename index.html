@@ -1,0 +1,547 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Pulse Topology - 3D Point Cloud</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { background: #0a0a0f; color: #ccc; font-family: 'Courier New', monospace; overflow: hidden; }
+  canvas { display: block; }
+  #ui {
+    position: fixed; top: 16px; left: 16px; z-index: 10;
+    display: flex; flex-direction: column; gap: 8px; max-width: 280px;
+  }
+  #ui label { font-size: 11px; color: #888; text-transform: uppercase; letter-spacing: 1px; }
+  #ui select, #ui input[type=range] { background: #111; border: 1px solid #333; color: #ccc;
+    padding: 4px 8px; font-family: inherit; font-size: 12px; cursor: pointer; width: 100%; }
+  #ui .hint { font-size: 10px; color: #555; line-height: 1.4; }
+  #info {
+    position: fixed; bottom: 16px; left: 16px; z-index: 10;
+    font-size: 11px; color: #555; line-height: 1.6; max-width: 560px;
+  }
+  #tooltip {
+    position: fixed; z-index: 20; pointer-events: none;
+    background: rgba(0,0,0,0.85); border: 1px solid #333;
+    padding: 8px 12px; font-size: 11px; line-height: 1.7;
+    color: #eee; display: none; white-space: pre;
+  }
+  #legend {
+    position: fixed; top: 16px; right: 16px; z-index: 10;
+    font-size: 11px; color: #666; line-height: 2; max-width: 260px;
+  }
+  .legend-row { display: flex; align-items: center; gap: 8px; }
+  .legend-dot { width: 10px; height: 10px; border-radius: 50%; flex-shrink: 0; }
+  #err { position: fixed; top: 50%; left: 50%; transform: translate(-50%,-50%);
+    background: #220000; border: 1px solid #633; padding: 20px; color: #faa; max-width: 90vw; display: none; z-index: 100; }
+  code { font-family: inherit; color: #888; }
+</style>
+</head>
+<body>
+
+<div id="err"></div>
+
+<div id="ui">
+  <div>
+    <label>Color by</label><br>
+    <select id="colorMode">
+      <option value="depth">Hang depth</option>
+      <option value="hRem">Horizontal slack (cable - ceil)</option>
+      <option value="strut">Strut</option>
+      <option value="dimmer">Dimmer</option>
+    </select>
+  </div>
+  <div>
+    <label>Point size</label><br>
+    <input type="range" id="ptSize" min="1" max="10" value="4" step="0.5">
+  </div>
+  <div>
+    <label>Drop line opacity</label><br>
+    <input type="range" id="lineOp" min="0" max="100" value="50" step="5">
+  </div>
+  <div>
+    <label>Cable-run line opacity</label><br>
+    <input type="range" id="lRunOp" min="0" max="100" value="20" step="1">
+  </div>
+  <div class="hint">
+    <b>Cable path</b> (per Blender routing):<br>
+    <span style="color:#77ccff">-- ceiling to long wall (x)</span><br>
+    <span style="color:#ffaa44">-- wall_run (remaining cable along wall)</span><br>
+    <code>cable = pz + ceiling_to_wall + wall_run</code>
+  </div>
+</div>
+
+<div id="legend"></div>
+<div id="tooltip"></div>
+
+<div id="info">
+  Drag orbit &middot; Scroll zoom &middot; Right-drag pan &middot; Hover point<br>
+  <span style="color:#444">Serve with Cursor Live Server or GitHub Pages &middot; Data source: <code>visualize_points.json</code></span>
+</div>
+
+<style>
+  .dim-label {
+    background: rgba(0,0,0,0.75);
+    border: 1px solid #556;
+    border-radius: 3px;
+    padding: 2px 7px;
+    font-size: 11px;
+    font-family: 'Courier New', monospace;
+    pointer-events: none;
+    white-space: nowrap;
+  }
+  .dim-label.drop  { color: #88ddff; border-color: #88ddff55; }
+  .dim-label.c2w   { color: #77ccff; border-color: #77ccff55; }
+  .dim-label.wr    { color: #ffaa44; border-color: #ffaa4455; }
+  .dim-label.gap   { color: #aaff66; border-color: #aaff6655; }
+  .dim-label.total { color: #ffffff; border-color: #ffffff44; font-weight: bold; }
+</style>
+
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+  }
+}
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { CSS2DRenderer, CSS2DObject } from 'three/addons/renderers/CSS2DRenderer.js';
+
+const errEl = document.getElementById('err');
+function showErr(msg) {
+  errEl.style.display = 'block';
+  errEl.textContent = msg;
+}
+
+let RAW = [];
+try {
+  const res = await fetch('visualize_points.json');
+  if (!res.ok) throw new Error(res.status + ' ' + res.statusText);
+  RAW = await res.json();
+} catch (e) {
+  showErr('Could not load visualize_points.json.\n\n' + e.message +
+    '\n\nRun: python3 export_visualize_json.py');
+  throw e;
+}
+
+// Long wall x from Blender (constant across all cable generators)
+const WALL_X = -3.6984481812;
+
+// Scene coords: x = mirrored px, y = -pz (ceiling y=0), z = py
+const pzMin = Math.min(...RAW.map(d => d.pz));
+const pzMax = Math.max(...RAW.map(d => d.pz));
+const ceilingY = 0;
+function socketY(d) { return -d.pz; }
+
+const hMin = Math.min(...RAW.map(d => d.hRem));
+const hMax = Math.max(...RAW.map(d => d.hRem));
+const maxStrut = Math.max(...RAW.map(d => d.strut));
+const maxDimmer = Math.max(...RAW.map(d => d.dimmer));
+
+const pxVals = RAW.map(d => d.px), pyVals = RAW.map(d => d.py);
+const minPx = Math.min(...pxVals), maxPx = Math.max(...pxVals);
+const minPy = Math.min(...pyVals), maxPy = Math.max(...pyVals);
+function mirrorPlanX(x) { return minPx + maxPx - x; }
+const meanSocketY = -RAW.reduce((s, d) => s + d.pz, 0) / RAW.length;
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(devicePixelRatio);
+renderer.setSize(innerWidth, innerHeight);
+renderer.setClearColor(0x0a0a0f);
+document.body.appendChild(renderer.domElement);
+
+const labelRenderer = new CSS2DRenderer();
+labelRenderer.setSize(innerWidth, innerHeight);
+labelRenderer.domElement.style.position = 'fixed';
+labelRenderer.domElement.style.top = '0';
+labelRenderer.domElement.style.left = '0';
+labelRenderer.domElement.style.pointerEvents = 'none';
+document.body.appendChild(labelRenderer.domElement);
+
+const scene = new THREE.Scene();
+scene.fog = new THREE.FogExp2(0x0a0a0f, 0.02);
+
+const camera = new THREE.PerspectiveCamera(45, innerWidth / innerHeight, 0.1, 200);
+camera.position.set(-12, 6, -6);
+
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+controls.dampingFactor = 0.08;
+controls.target.set(-2, -2.5, 6);
+controls.update();
+
+function depthColor(pz) {
+  const t = (pz - pzMin) / (pzMax - pzMin || 1);
+  return new THREE.Color().setHSL(0.55 - t * 0.45, 1.0, 0.55 + t * 0.1);
+}
+function hRemColor(h) {
+  const t = (h - hMin) / (hMax - hMin || 1);
+  return new THREE.Color().setHSL(0.25 - t * 0.25, 0.95, 0.5);
+}
+function strutColor(strut) {
+  return new THREE.Color().setHSL((strut - 1) / maxStrut, 0.85, 0.55);
+}
+function dimmerColor(dimmer) {
+  return new THREE.Color().setHSL((dimmer - 1) / maxDimmer * 0.75, 0.9, 0.5);
+}
+
+function pointColor(d, mode) {
+  if (mode === 'depth') return depthColor(d.pz);
+  if (mode === 'hRem') return hRemColor(d.hRem);
+  if (mode === 'strut') return strutColor(d.strut);
+  return dimmerColor(d.dimmer);
+}
+
+let colorMode = 'depth';
+let displayedRawIndex = [];
+
+const ptGeo = new THREE.BufferGeometry();
+const ptMat = new THREE.PointsMaterial({
+  size: parseFloat(document.getElementById('ptSize').value) * 0.02,
+  vertexColors: true, sizeAttenuation: true, transparent: true, opacity: 1.0
+});
+const pointCloud = new THREE.Points(ptGeo, ptMat);
+scene.add(pointCloud);
+
+const lineGeo = new THREE.BufferGeometry();
+const lineMat = new THREE.LineBasicMaterial({ vertexColors: true, transparent: true, opacity: 0.5 });
+const dropLines = new THREE.LineSegments(lineGeo, lineMat);
+scene.add(dropLines);
+
+// Ceiling-to-wall segments (cyan)
+const c2wGeo = new THREE.BufferGeometry();
+const c2wMat = new THREE.LineBasicMaterial({ color: 0x77ccff, transparent: true, opacity: 0.33 });
+const c2wLines = new THREE.LineSegments(c2wGeo, c2wMat);
+scene.add(c2wLines);
+
+// Wall-run segments (orange) - drawn along py at ceiling, length = wallRun
+const wrGeo = new THREE.BufferGeometry();
+const wrMat = new THREE.LineBasicMaterial({ color: 0xffaa44, transparent: true, opacity: 0.33 });
+const wrLines = new THREE.LineSegments(wrGeo, wrMat);
+scene.add(wrLines);
+
+function rebuildVisibleGeometry() {
+  const vis = RAW.map((_, i) => i);
+  displayedRawIndex = vis;
+  const n = vis.length;
+
+  const pos = new Float32Array(Math.max(1, n) * 3);
+  const col = new Float32Array(Math.max(1, n) * 3);
+  const linePos = new Float32Array(Math.max(1, n) * 6);
+  const lineCol = new Float32Array(Math.max(1, n) * 6);
+  const c2wPos = new Float32Array(Math.max(1, n) * 6);
+  const wrPos = new Float32Array(Math.max(1, n) * 6);
+
+  for (let j = 0; j < n; j++) {
+    const d = RAW[vis[j]];
+    const mx = mirrorPlanX(d.px);
+    const wallMx = mirrorPlanX(WALL_X);
+    const sy = socketY(d);
+
+    // Point
+    pos[j * 3] = mx; pos[j * 3 + 1] = sy; pos[j * 3 + 2] = d.py;
+    const c = pointColor(d, colorMode);
+    col[j * 3] = c.r; col[j * 3 + 1] = c.g; col[j * 3 + 2] = c.b;
+
+    // Drop line: ceiling to socket
+    linePos[j * 6]     = mx; linePos[j * 6 + 1] = ceilingY; linePos[j * 6 + 2] = d.py;
+    linePos[j * 6 + 3] = mx; linePos[j * 6 + 4] = sy;       linePos[j * 6 + 5] = d.py;
+    lineCol[j * 6] = c.r * 0.4; lineCol[j * 6 + 1] = c.g * 0.4; lineCol[j * 6 + 2] = c.b * 0.4;
+    lineCol[j * 6 + 3] = c.r; lineCol[j * 6 + 4] = c.g; lineCol[j * 6 + 5] = c.b;
+
+    // Ceiling-to-wall: from mount px to WALL_X (along x) drawn at socket height
+    c2wPos[j * 6]     = mx;     c2wPos[j * 6 + 1] = sy; c2wPos[j * 6 + 2] = d.py;
+    c2wPos[j * 6 + 3] = wallMx; c2wPos[j * 6 + 4] = sy; c2wPos[j * 6 + 5] = d.py;
+
+    // Wall-run: at wall x, from py toward -py, length = wallRun, drawn at socket height
+    const wrLen = d.wallRun || 0;
+    const wrEndPy = d.py - wrLen;
+    wrPos[j * 6]     = wallMx; wrPos[j * 6 + 1] = sy; wrPos[j * 6 + 2] = d.py;
+    wrPos[j * 6 + 3] = wallMx; wrPos[j * 6 + 4] = sy; wrPos[j * 6 + 5] = wrEndPy;
+  }
+
+  const pVert = n === 0 ? 1 : n;
+  if (n === 0) {
+    pos[0] = 0; pos[1] = 0; pos[2] = 0;
+    col[0] = 0; col[1] = 0; col[2] = 0;
+    linePos.fill(0); lineCol.fill(0);
+    c2wPos.fill(0); wrPos.fill(0);
+  }
+
+  ptGeo.deleteAttribute('position'); ptGeo.deleteAttribute('color');
+  ptGeo.setAttribute('position', new THREE.BufferAttribute(pos.subarray(0, pVert * 3), 3));
+  ptGeo.setAttribute('color', new THREE.BufferAttribute(col.subarray(0, pVert * 3), 3));
+
+  lineGeo.deleteAttribute('position'); lineGeo.deleteAttribute('color');
+  lineGeo.setAttribute('position', new THREE.BufferAttribute(linePos.subarray(0, pVert * 6), 3));
+  lineGeo.setAttribute('color', new THREE.BufferAttribute(lineCol.subarray(0, pVert * 6), 3));
+
+  if (c2wGeo.getAttribute('position')) c2wGeo.deleteAttribute('position');
+  c2wGeo.setAttribute('position', new THREE.BufferAttribute(c2wPos.subarray(0, pVert * 6), 3));
+
+  if (wrGeo.getAttribute('position')) wrGeo.deleteAttribute('position');
+  wrGeo.setAttribute('position', new THREE.BufferAttribute(wrPos.subarray(0, pVert * 6), 3));
+
+  pointCloud.visible = n > 0;
+  dropLines.visible = n > 0;
+  c2wLines.visible = n > 0;
+  wrLines.visible = n > 0;
+}
+
+// Room / ceiling
+const ceilW = Math.abs(maxPx - minPx) + 1.0;
+const ceilD = Math.abs(maxPy - minPy) + 1.0;
+const cxMid = (minPx + maxPx) / 2, czMid = (minPy + maxPy) / 2;
+
+const ceilGeo = new THREE.PlaneGeometry(ceilW, ceilD);
+const ceilMat = new THREE.MeshBasicMaterial({ color: 0x111122, transparent: true, opacity: 0.25, side: THREE.DoubleSide });
+const ceiling = new THREE.Mesh(ceilGeo, ceilMat);
+ceiling.rotation.x = Math.PI / 2;
+ceiling.position.set(cxMid, ceilingY, czMid);
+scene.add(ceiling);
+
+const gridHelper = new THREE.GridHelper(Math.max(ceilW, ceilD), 20, 0x223344, 0x112233);
+gridHelper.position.set(cxMid, ceilingY, czMid);
+scene.add(gridHelper);
+
+const roomPts = [
+  new THREE.Vector3(mirrorPlanX(minPx - 0.15), ceilingY, minPy - 0.15),
+  new THREE.Vector3(mirrorPlanX(maxPx + 0.15), ceilingY, minPy - 0.15),
+  new THREE.Vector3(mirrorPlanX(maxPx + 0.15), ceilingY, maxPy + 0.15),
+  new THREE.Vector3(mirrorPlanX(minPx - 0.15), ceilingY, maxPy + 0.15),
+  new THREE.Vector3(mirrorPlanX(minPx - 0.15), ceilingY, minPy - 0.15),
+];
+scene.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(roomPts), new THREE.LineBasicMaterial({ color: 0x334466 })));
+
+// Wall line indicator (vertical line at WALL_X along entire py range)
+const wallLinePts = [
+  new THREE.Vector3(mirrorPlanX(WALL_X), ceilingY, minPy - 0.3),
+  new THREE.Vector3(mirrorPlanX(WALL_X), ceilingY, maxPy + 0.3),
+];
+scene.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(wallLinePts), new THREE.LineBasicMaterial({ color: 0x446688, transparent: true, opacity: 0.6 })));
+
+function buildLegend(mode) {
+  const el = document.getElementById('legend');
+  el.innerHTML = `<div style="color:#aaa;margin-bottom:6px">Room (plan)</div>
+    <div class="legend-row">Short <b>px</b></div><div style="margin-left:18px">${minPx.toFixed(2)} ... ${maxPx.toFixed(2)} m</div>
+    <div class="legend-row">Long <b>py</b></div><div style="margin-left:18px">${minPy.toFixed(2)} ... ${maxPy.toFixed(2)} m</div>
+    <div style="margin-top:8px;color:#669">Long wall at px = ${WALL_X.toFixed(3)} m</div>
+    <div style="margin-top:4px;color:#666;font-size:10px">3D: <b>px</b> mirrored L-R</div>
+    <div style="margin-top:8px;color:#aaa">Slack: ${hMin.toFixed(2)} - ${hMax.toFixed(2)} m</div>
+    <div style="margin-top:6px;color:#77ccff">-- ceiling to wall</div>
+    <div style="margin-top:4px;color:#fa8">-- wall run</div>
+    <div style="margin-top:4px;color:#aaff66">-- wall-run end to strut 1 (hover)</div>`;
+  if (mode === 'depth') {
+    el.innerHTML += `<div class="legend-row" style="margin-top:8px"><div class="legend-dot" style="background:#00eeff"></div> shallow</div>
+      <div class="legend-row"><div class="legend-dot" style="background:#8800ff"></div> deep</div>`;
+  } else if (mode === 'hRem') {
+    el.innerHTML += `<div class="legend-row" style="margin-top:8px"><div class="legend-dot" style="background:#44ff88"></div> less slack</div>
+      <div class="legend-row"><div class="legend-dot" style="background:#ff6644"></div> more slack</div>`;
+  }
+}
+
+function refresh() {
+  rebuildVisibleGeometry();
+  buildLegend(colorMode);
+}
+
+buildLegend(colorMode);
+refresh();
+
+document.getElementById('colorMode').addEventListener('change', e => {
+  colorMode = e.target.value;
+  refresh();
+});
+document.getElementById('ptSize').addEventListener('input', e => {
+  ptMat.size = parseFloat(e.target.value) * 0.02;
+});
+document.getElementById('lineOp').addEventListener('input', e => {
+  lineMat.opacity = parseFloat(e.target.value) / 100;
+});
+document.getElementById('lRunOp').addEventListener('input', e => {
+  c2wMat.opacity = parseFloat(e.target.value) / 100;
+  wrMat.opacity = parseFloat(e.target.value) / 100;
+});
+
+const raycaster = new THREE.Raycaster();
+raycaster.params.Points.threshold = 0.12;
+const mouse = new THREE.Vector2();
+const tooltip = document.getElementById('tooltip');
+let hoveredIdx = -1;
+const highlightMesh = new THREE.Mesh(
+  new THREE.SphereGeometry(0.08, 8, 8),
+  new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.9 })
+);
+highlightMesh.visible = false;
+scene.add(highlightMesh);
+
+// ── Dimension / highlight geometry on hover ──────────────────────────────────
+const TICK = 0.08;
+
+// Strut 1 is the front row at minPy; compute once from data
+const strut1Py = Math.min(...RAW.filter(d => d.strut === 1).map(d => d.py));
+
+// Segments:
+//  0  drop (ceiling->socket)
+//  1  c2w (socket height, x)
+//  2  wall-run (socket height, py)
+//  3  gap: wall-run-end → strut-1 line (socket height, py)
+//  4  strut-1 marker tick at wall (horizontal reference bar)
+//  Ticks: 5..10  (6 tick marks × 2 verts each = 12 verts)
+// Total: 11 segments × 2 verts × 3 floats = 66
+const dimPos = new Float32Array(66);
+const dimGeo = new THREE.BufferGeometry();
+dimGeo.setAttribute('position', new THREE.BufferAttribute(dimPos, 3));
+const dimMat = new THREE.LineBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.9, depthTest: false });
+const dimLines = new THREE.LineSegments(dimGeo, dimMat);
+dimLines.visible = false;
+dimLines.renderOrder = 20;
+scene.add(dimLines);
+
+// Gap segment (strut-1 distance) gets its own colour via a second LineSegments
+const gapPos = new Float32Array(6);
+const gapGeo = new THREE.BufferGeometry();
+gapGeo.setAttribute('position', new THREE.BufferAttribute(gapPos, 3));
+const gapMat = new THREE.LineBasicMaterial({ color: 0xaaff66, transparent: true, opacity: 0.95, depthTest: false });
+const gapLine = new THREE.LineSegments(gapGeo, gapMat);
+gapLine.visible = false;
+gapLine.renderOrder = 21;
+scene.add(gapLine);
+
+// CSS2D labels
+function makeLabel(cls) {
+  const div = document.createElement('div');
+  div.className = 'dim-label ' + cls;
+  div.textContent = '';
+  const obj = new CSS2DObject(div);
+  obj.visible = false;
+  scene.add(obj);
+  return { obj, div };
+}
+const lblDrop  = makeLabel('drop');
+const lblC2w   = makeLabel('c2w');
+const lblWr    = makeLabel('wr');
+const lblGap   = makeLabel('gap');
+const lblTotal = makeLabel('total');
+
+function v(arr, off, x, y, z) { arr[off] = x; arr[off+1] = y; arr[off+2] = z; }
+
+function setDimensions(d) {
+  const mx      = mirrorPlanX(d.px);
+  const wallMx  = mirrorPlanX(WALL_X);
+  const sy      = socketY(d);
+  const wrLen   = d.wallRun || 0;
+  const wrEndPy = d.py - wrLen;
+  // strut-1 reference line in scene z = strut1Py (already a py value)
+  const s1z     = strut1Py;
+  const gapDist = Math.abs(wrEndPy - s1z);
+  const p = dimPos;
+
+  // 0: drop
+  v(p,  0, mx, ceilingY, d.py);  v(p,  3, mx, sy, d.py);
+  // 1: ceiling-to-wall (at socket height)
+  v(p,  6, mx, sy, d.py);        v(p,  9, wallMx, sy, d.py);
+  // 2: wall-run
+  v(p, 12, wallMx, sy, d.py);    v(p, 15, wallMx, sy, wrEndPy);
+  // 3: strut-1 marker tick at wall (short horizontal bar showing strut-1 level)
+  v(p, 18, wallMx - 0.25, sy, s1z); v(p, 21, wallMx + 0.25, sy, s1z);
+  // ticks for drop
+  v(p, 24, mx-TICK, ceilingY, d.py); v(p, 27, mx+TICK, ceilingY, d.py);
+  v(p, 30, mx-TICK, sy, d.py);       v(p, 33, mx+TICK, sy, d.py);
+  // ticks for c2w
+  v(p, 36, mx, sy-TICK, d.py);       v(p, 39, mx, sy+TICK, d.py);
+  v(p, 42, wallMx, sy-TICK, d.py);   v(p, 45, wallMx, sy+TICK, d.py);
+  // ticks for wall-run start
+  v(p, 48, wallMx-TICK, sy, d.py);   v(p, 51, wallMx+TICK, sy, d.py);
+  // tick for wall-run end (shared with gap start)
+  v(p, 54, wallMx-TICK, sy, wrEndPy); v(p, 57, wallMx+TICK, sy, wrEndPy);
+  // tick for strut-1 level at wall
+  v(p, 60, wallMx-TICK, sy, s1z);    v(p, 63, wallMx+TICK, sy, s1z);
+
+  dimGeo.attributes.position.needsUpdate = true;
+
+  // Gap line (green): wall-run end → strut-1 py
+  v(gapPos, 0, wallMx, sy, wrEndPy);
+  v(gapPos, 3, wallMx, sy, s1z);
+  gapGeo.attributes.position.needsUpdate = true;
+
+  // Labels
+  lblDrop.obj.position.set(mx + 0.18, (ceilingY + sy) / 2, d.py);
+  lblDrop.div.textContent = d.pz.toFixed(3) + ' m  (drop)';
+
+  lblC2w.obj.position.set((mx + wallMx) / 2, sy - 0.18, d.py);
+  lblC2w.div.textContent = d.c2w.toFixed(3) + ' m  (to wall)';
+
+  lblWr.obj.position.set(wallMx + 0.18, sy, (d.py + wrEndPy) / 2);
+  lblWr.div.textContent = wrLen.toFixed(3) + ' m  (wall run)';
+
+  lblGap.obj.position.set(wallMx + 0.22, sy, (wrEndPy + s1z) / 2);
+  lblGap.div.textContent = gapDist.toFixed(3) + ' m  (to strut 1)';
+
+  lblTotal.obj.position.set(mx + 0.18, ceilingY + 0.18, d.py);
+  lblTotal.div.textContent = d.cable.toFixed(3) + ' m  total';
+
+  [lblDrop, lblC2w, lblWr, lblGap, lblTotal].forEach(l => l.obj.visible = true);
+  dimLines.visible = true;
+  gapLine.visible = gapDist > 0.001;
+}
+
+function hideDimensions() {
+  dimLines.visible = false;
+  gapLine.visible = false;
+  [lblDrop, lblC2w, lblWr, lblGap, lblTotal].forEach(l => l.obj.visible = false);
+}
+
+window.addEventListener('mousemove', e => {
+  mouse.x = (e.clientX / innerWidth) * 2 - 1;
+  mouse.y = -(e.clientY / innerHeight) * 2 + 1;
+  tooltip.style.left = (e.clientX + 16) + 'px';
+  tooltip.style.top = (e.clientY - 10) + 'px';
+});
+
+window.addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+  labelRenderer.setSize(innerWidth, innerHeight);
+});
+
+function animate() {
+  requestAnimationFrame(animate);
+  controls.update();
+
+  raycaster.setFromCamera(mouse, camera);
+  const intersects = pointCloud.visible ? raycaster.intersectObject(pointCloud) : [];
+  if (intersects.length > 0 && displayedRawIndex.length > 0) {
+    const bufIdx = intersects[0].index;
+    const rawIdx = displayedRawIndex[bufIdx];
+    const d = RAW[rawIdx];
+    if (rawIdx !== hoveredIdx) {
+      hoveredIdx = rawIdx;
+      tooltip.style.display = 'block';
+      tooltip.textContent =
+        `ID: ${d.id + 1}   Strut: ${d.strut}   Dimmer: ${d.dimmer}\n` +
+        `pz: ${d.pz.toFixed(3)} m  +  c2w: ${d.c2w.toFixed(3)} m  +  wall: ${d.wallRun.toFixed(3)} m  =  ${d.cable.toFixed(3)} m
+` +
+        `Label: ${((d.label || "").replace(/\n/g, " | "))}`;
+    }
+    highlightMesh.position.set(mirrorPlanX(d.px), socketY(d), d.py);
+    highlightMesh.visible = true;
+    setDimensions(d);
+  } else {
+    if (hoveredIdx !== -1) hideDimensions();
+    hoveredIdx = -1;
+    tooltip.style.display = 'none';
+    highlightMesh.visible = false;
+  }
+
+  renderer.render(scene, camera);
+  labelRenderer.render(scene, camera);
+}
+animate();
+</script>
+</body>
+</html>
