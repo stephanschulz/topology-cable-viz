@@ -147,6 +147,77 @@ const minPy = Math.min(...pyVals), maxPy = Math.max(...pyVals);
 function mirrorPlanX(x) { return minPx + maxPx - x; }
 const meanSocketY = -RAW.reduce((s, d) => s + d.pz, 0) / RAW.length;
 
+// ── Mounting pitch verification ──────────────────────────────────────────────
+// Designer spec: 0.28 m along a row (px), 0.30 m between rows (py, perpendicular).
+const PITCH_POS = 0.28;   // along row (consecutive pos)
+const PITCH_ROW = 0.30;   // between adjacent rows (py)
+const PITCH_TOL = 0.015;  // pass/fail band
+
+function parseRowPos(label) {
+  const m = /row:(\d+),pos:(\d+)/.exec(label || '');
+  return m ? { row: +m[1], pos: +m[2] } : { row: null, pos: null };
+}
+for (const d of RAW) { const rp = parseRowPos(d.label); d._row = rp.row; d._pos = rp.pos; }
+
+const byRowPos = new Map();   // "row:pos" -> point
+const byRow = new Map();      // row -> [points]
+for (const d of RAW) {
+  byRowPos.set(d._row + ':' + d._pos, d);
+  if (!byRow.has(d._row)) byRow.set(d._row, []);
+  byRow.get(d._row).push(d);
+}
+
+function pitchDist2d(a, b) { return Math.hypot(a.px - b.px, a.py - b.py); }
+
+function sameRowNeighbor(d) {
+  let best = null;
+  for (const dp of [-1, 1]) {
+    const o = byRowPos.get(d._row + ':' + (d._pos + dp));
+    if (!o) continue;
+    const dist = pitchDist2d(d, o);
+    if (!best || dist < best.dist) best = { dist, o };
+  }
+  return best;
+}
+
+function perpRowNeighbor(d) {
+  let best = null;
+  for (const dr of [-1, 1]) {
+    const row = byRow.get(d._row + dr);
+    if (!row) continue;
+    for (const o of row) {
+      const dist = pitchDist2d(d, o);
+      if (!best || dist < best.dist) best = { dist, o };
+    }
+  }
+  return best;
+}
+
+function fmtCheck(actual, target) {
+  const diff = actual - target;
+  const ok = Math.abs(diff) <= PITCH_TOL;
+  return `design ${target.toFixed(2)} ${ok ? 'OK' : 'CHECK ' + (diff >= 0 ? '+' : '') + diff.toFixed(3)}`;
+}
+
+function pitchTooltip(d) {
+  if (d._row == null) return 'pitch: no row/pos in label';
+  const lines = [];
+  const sr = sameRowNeighbor(d);
+  if (sr) {
+    lines.push(`Same row -> pos ${sr.o._pos}: 2D ${sr.dist.toFixed(3)} m  (${fmtCheck(sr.dist, PITCH_POS)})`);
+  } else {
+    lines.push('Same row: end of row');
+  }
+  const pr = perpRowNeighbor(d);
+  if (pr) {
+    const dpy = Math.abs(pr.o.py - d.py);
+    lines.push(`Next row ${pr.o._row}: 2D ${pr.dist.toFixed(3)} m, py ${dpy.toFixed(3)} m  (${fmtCheck(dpy, PITCH_ROW)})`);
+  } else {
+    lines.push('Next row: none');
+  }
+  return lines.join('\n');
+}
+
 const renderer = new THREE.WebGLRenderer({ antialias: true });
 renderer.setPixelRatio(devicePixelRatio);
 renderer.setSize(innerWidth, innerHeight);
@@ -524,9 +595,10 @@ function animate() {
       tooltip.style.display = 'block';
       tooltip.textContent =
         `ID: ${d.id + 1}   Strut: ${d.strut}   Dimmer: ${d.dimmer}\n` +
-        `pz: ${d.pz.toFixed(3)} m  +  c2w: ${d.c2w.toFixed(3)} m  +  wall: ${d.wallRun.toFixed(3)} m  =  ${d.cable.toFixed(3)} m
-` +
-        `Label: ${((d.label || "").replace(/\n/g, " | "))}`;
+        `Row ${d._row}, pos ${d._pos}   (px ${d.px.toFixed(3)}, py ${d.py.toFixed(3)})\n` +
+        pitchTooltip(d) + '\n' +
+        `pz: ${d.pz.toFixed(3)} m  +  c2w: ${d.c2w.toFixed(3)} m  +  wall: ${d.wallRun.toFixed(3)} m  =  ${d.cable.toFixed(3)} m\n` +
+        `Label: ${((d.label || "").replace(/[\r\n]+/g, " | "))}`;
     }
     highlightMesh.position.set(mirrorPlanX(d.px), socketY(d), d.py);
     highlightMesh.visible = true;
